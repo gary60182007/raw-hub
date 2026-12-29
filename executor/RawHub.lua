@@ -1,5 +1,5 @@
 --!nocheck
--- Raw Hub v2.2 | Mid Eastern Conflict Sim
+-- Raw Hub v2.3 | Mid Eastern Conflict Sim
 -- Custom executor runtime: detailed ESP, smooth aim and automatic ACS ballistic compensation.
 
 local Env = (getgenv and getgenv()) or _G
@@ -29,6 +29,7 @@ local Runtime = {
     Visuals = {},
     Cache = {},
     Running = true,
+    Version = "2.3.0",
     Gui = nil,
 }
 Env.RawHubV2 = Runtime
@@ -59,7 +60,7 @@ local Config = {
         VisibleCheck = true,
         StickyTarget = true,
         FOV = 210,
-        Smoothness = 12,
+        Smoothness = 8,
         MaxTurnRate = 540,
         MaxDistance = 3000,
         AimPart = "Auto",
@@ -872,6 +873,9 @@ local function makeSlider(parent, title, minimum, maximum, step, initial, suffix
     stroke(knob, Theme.Accent2, 0.25, 1)
     local value = initial
     local dragging = false
+    local dragStartValue = value
+    local dragDeltaX = 0
+    local dragBarWidth = 1
     local function formatValue(number)
         if step < 1 then
             return string.format("%.2f%s", number, suffix or "")
@@ -897,11 +901,28 @@ local function makeSlider(parent, title, minimum, maximum, step, initial, suffix
     connect(bar.InputBegan, function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
-            updateFromX(input.Position.X)
+            dragBarWidth = math.max(bar.AbsoluteSize.X, 1)
+            local mouseLocked = UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default
+            if input.UserInputType == Enum.UserInputType.Touch or not mouseLocked then
+                updateFromX(input.Position.X)
+            end
+            dragStartValue = value
+            dragDeltaX = 0
         end
     end)
     connect(UserInputService.InputChanged, function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        if not dragging then
+            return
+        end
+        if input.UserInputType == Enum.UserInputType.MouseMovement then
+            local range = math.max(maximum - minimum, 0.0001)
+            local pixelsPerUnit = dragBarWidth / range
+            local minDelta = (minimum - dragStartValue) * pixelsPerUnit
+            local maxDelta = (maximum - dragStartValue) * pixelsPerUnit
+            local deltaX = input.Delta and input.Delta.X or 0
+            dragDeltaX = math.clamp(dragDeltaX + deltaX, minDelta, maxDelta)
+            set(dragStartValue + dragDeltaX / pixelsPerUnit)
+        elseif input.UserInputType == Enum.UserInputType.Touch then
             updateFromX(input.Position.X)
         end
     end)
@@ -997,7 +1018,7 @@ makeSlider(aimTuning, "FOV radius", 40, 500, 5, Config.Aim.FOV, " px", function(
     Config.Aim.FOV = value
     FOVCircle.Size = UDim2.fromOffset(value * 2, value * 2)
 end)
-makeSlider(aimTuning, "Smoothness", 2, 30, 1, Config.Aim.Smoothness, "", function(value)
+makeSlider(aimTuning, "Smoothness (higher = smoother)", 1, 30, 1, Config.Aim.Smoothness, "", function(value)
     Config.Aim.Smoothness = value
 end)
 makeSlider(aimTuning, "Maximum turn rate", 45, 900, 15, Config.Aim.MaxTurnRate, "°/s", function(value)
@@ -1331,10 +1352,15 @@ local function updateBallistics()
             local gravCoeff = tonumber(config.GravCoeff) or 1
             result.Weapon = tool.Name
             result.Speed = tonumber(config.MuzzleVelocity) * multiplier
-            result.Gravity = gravityBase * gravCoeff
+            -- ACS BulletShared.MoveBullet subtracts BulletGravity * GravCoeff * dt / 2 every heartbeat,
+            -- so the actual downward acceleration is BulletGravity * GravCoeff / 2.
+            result.Gravity = gravityBase * gravCoeff * 0.5
             result.GravCoeff = gravCoeff
             result.Source = multiplier ~= 1 and "ACS + attachments" or "ACS weapon config"
             result.Tool = tool
+            local modelValue = config.Model
+            result.Model = type(modelValue) == "string" and modelValue or (typeof(modelValue) == "Instance" and modelValue.Name) or tool.Name
+            result.CastFromCam = config.CastFromCam == true
         end
     end
     Ballistics = result
@@ -1346,24 +1372,50 @@ local function currentBallistics()
     return speed, gravity
 end
 
+local function getBulletOrigin()
+    local camera = workspace.CurrentCamera or Camera
+    if not camera then
+        return Vector3.zero
+    end
+    local cameraPosition = camera.CFrame.Position
+    local character = getCharacter()
+    local tool = character and character:FindFirstChildOfClass("Tool")
+    if not Config.Aim.AutoBallistics or not Ballistics.Tool or tool ~= Ballistics.Tool or Ballistics.CastFromCam then
+        return cameraPosition
+    end
+    local viewmodel = camera:FindFirstChild("Viewmodel")
+    local modelName = Ballistics.Model or tool.Name
+    local gun = viewmodel and (viewmodel:FindFirstChild(modelName) or viewmodel:FindFirstChild(tool.Name))
+    local handle = gun and gun:FindFirstChild("Handle")
+    local muzzle = handle and handle:FindFirstChild("Muzzle")
+    if muzzle and muzzle:IsA("Attachment") then
+        local muzzlePosition = muzzle.WorldPosition
+        if (muzzlePosition - cameraPosition).Magnitude <= 20 then
+            return muzzlePosition
+        end
+    end
+    return cameraPosition
+end
+
 local function solveBallistic(origin, targetPosition, targetVelocity)
     local speed, gravity = currentBallistics()
     if not Config.Aim.Prediction then
         return targetPosition, 0, 0, 0
     end
-    if targetVelocity.Magnitude > 180 then
-        targetVelocity = targetVelocity.Unit * 180
+    local targetSpeed = targetVelocity.Magnitude
+    if targetSpeed > speed * 0.9 then
+        targetVelocity = targetVelocity.Unit * (speed * 0.9)
     end
     local flightTime = (targetPosition - origin).Magnitude / speed
     local futurePosition = targetPosition
     local aimPoint = targetPosition
     local drop = 0
-    for _ = 1, 8 do
+    for _ = 1, 12 do
         futurePosition = targetPosition + targetVelocity * flightTime
         drop = 0.5 * gravity * flightTime * flightTime
         aimPoint = futurePosition + Vector3.new(0, drop, 0)
         local nextTime = (aimPoint - origin).Magnitude / speed
-        if math.abs(nextTime - flightTime) < 0.0005 then
+        if math.abs(nextTime - flightTime) < 0.0001 then
             flightTime = nextTime
             break
         end
@@ -1505,7 +1557,8 @@ local function evaluateTarget(player, allowSticky)
     if Config.Aim.VisibleCheck and not isVisible then
         return nil
     end
-    local aimPoint, flightTime, drop, lead = solveBallistic(Camera.CFrame.Position, aimPart.Position, data.Root.AssemblyLinearVelocity)
+    local bulletOrigin = getBulletOrigin()
+    local aimPoint, flightTime, drop, lead = solveBallistic(bulletOrigin, aimPart.Position, data.Root.AssemblyLinearVelocity)
     local viewport, onScreen = Camera:WorldToViewportPoint(aimPoint)
     if not onScreen or viewport.Z <= 0 then
         return nil
@@ -1525,6 +1578,7 @@ local function evaluateTarget(player, allowSticky)
         Head = data.Head,
         AimPart = aimPart,
         AimPoint = aimPoint,
+        BulletOrigin = bulletOrigin,
         BasePoint = aimPart.Position,
         Distance = data.Distance,
         ScreenDistance = screenDistance,
@@ -2063,7 +2117,7 @@ local function updateVisual(player, visual)
     visual.InfoPlate.Visible = #pieces > 0
 
     local aimPart = getPreferredPart(data.Character) or data.Head
-    local predicted, flightTime, drop, lead = solveBallistic(Camera.CFrame.Position, aimPart.Position, data.Root.AssemblyLinearVelocity)
+    local predicted, flightTime, drop, lead = solveBallistic(getBulletOrigin(), aimPart.Position, data.Root.AssemblyLinearVelocity)
     visual.Ballistic.Text = string.format("DROP %.1f   LEAD %.1f   %dms", drop, lead, flightTime * 1000)
     visual.BallisticPlate.Position = UDim2.fromOffset(x + width * 0.5, y + height + 31)
     visual.BallisticPlate.Visible = Config.ESP.Prediction and Config.Aim.Prediction and selected
@@ -2113,8 +2167,15 @@ local function applyAim(deltaTime)
     if Config.Aim.VisibleCheck and not selectedTarget.Visible then
         return
     end
+    local position = Camera.CFrame.Position
+    local bulletOrigin = selectedTarget.BulletOrigin or position
+    local aimVector = selectedTarget.AimPoint - bulletOrigin
+    if aimVector.Magnitude < 0.01 then
+        return
+    end
+    local lookPoint = position + aimVector.Unit * 100
     if Config.Aim.Method == "Mouse" and type(mouseMove) == "function" then
-        local point, onScreen = Camera:WorldToViewportPoint(selectedTarget.AimPoint)
+        local point, onScreen = Camera:WorldToViewportPoint(lookPoint)
         if onScreen and point.Z > 0 then
             local mousePosition = getMousePosition()
             local delta = Vector2.new(point.X, point.Y) - mousePosition
@@ -2123,15 +2184,12 @@ local function applyAim(deltaTime)
         end
         return
     end
-    local position = Camera.CFrame.Position
-    local direction = selectedTarget.AimPoint - position
-    if direction.Magnitude < 0.01 then
-        return
-    end
-    local desired = CFrame.lookAt(position, selectedTarget.AimPoint, Camera.CFrame.UpVector)
+    local desired = CFrame.lookAt(position, lookPoint, Camera.CFrame.UpVector)
     local dot = math.clamp(Camera.CFrame.LookVector:Dot(desired.LookVector), -1, 1)
     local angle = math.acos(dot)
-    local alpha = 1 - math.exp(-Config.Aim.Smoothness * deltaTime)
+    local smoothness = math.clamp(tonumber(Config.Aim.Smoothness) or 1, 1, 100)
+    local response = 60 / (smoothness + 1)
+    local alpha = 1 - math.exp(-response * deltaTime)
     if angle > 0 then
         local maxStep = math.rad(Config.Aim.MaxTurnRate) * deltaTime
         alpha = math.min(alpha, maxStep / angle)
@@ -2247,5 +2305,5 @@ end)
 
 connect(RunService.RenderStepped, render)
 
-notify("RAW HUB v2.2", "Minimal label ESP, clean chams and ballistics loaded", Theme.Green)
-print("[Raw Hub v2.2] Loaded | RMB aim | F1 ESP | F2 aim | RightShift menu | END unload")
+notify("RAW HUB v2.3", "Lock-safe sliders and half-gravity ACS prediction loaded", Theme.Green)
+print("[Raw Hub v2.3] Loaded | RMB aim | F1 ESP | F2 aim | RightShift menu | END unload | Smooth=" .. tostring(Config.Aim.Smoothness))
